@@ -66,3 +66,8 @@
 - 退款与升级规则是什么？
 
 选适合自己的套餐，比单纯追求最低价格更重要。
+
+
+## 实用教程
+
+- [Clash Verge 订阅导入成功却无法连接？5 步排查指南](clash-verge-connection-troubleshooting.md)
