@@ -1,0 +1,92 @@
+name: IndexNow after Pages deployment
+on:
+  workflow_run:
+    workflows: [pages-build-deployment]
+    types: [completed]
+    branches: [main]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: indexnow-pages
+  cancel-in-progress: false
+jobs:
+  notify:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+      - name: Compare deployed pages and submit changed URLs
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, json, subprocess, urllib.request, urllib.error, pathlib, xml.etree.ElementTree as ET, re
+          from urllib.parse import urlsplit
+          base = 'https://shuitablip.github.io/node-subscription-guide/'
+          key = 'f8dae0b9247448f0983acd102dc9ec35'
+          def command(*args):
+              return subprocess.check_output(args, text=True).strip()
+          def urls(xml):
+              return {e.text for e in ET.fromstring(xml).findall('.//{http://www.sitemaps.org/schemas/sitemap/0.9}loc') if e.text and e.text.startswith(base)} if xml else set()
+          def previous_file(sha, name):
+              try:
+                  return command('git', 'show', sha + ':' + name)
+              except subprocess.CalledProcessError:
+                  return ''
+          runs = json.loads(command('gh', 'api', 'repos/'+os.environ['REPO']+'/actions/workflows/'+os.environ['WORKFLOW_ID']+'/runs?branch=main&status=success&per_page=100'))['workflow_runs']
+          run_id = int(os.environ['RUN_ID'])
+          current = next((r for r in runs if r['id'] == run_id), None)
+          previous = next((r for r in runs if r['id'] != run_id and current and r['created_at'] < current['created_at']), None)
+          now = urls(pathlib.Path('sitemap.xml').read_text())
+          if previous:
+              sha = previous['head_sha']
+              old_xml = previous_file(sha, 'sitemap.xml')
+              old = urls(old_xml) if old_xml else {base}
+              changed = set(command('git','diff','--name-only',sha,os.environ['DEPLOY_SHA']).splitlines())
+              selected = now ^ old
+              # The current site renders root Markdown files and Jekyll templates into the homepage.
+              if any(p.endswith(('.md', '.html', '.css', '.js')) or p.startswith(('_layouts/', '_includes/')) or p == '_config.yml' for p in changed):
+                  selected |= (now & old)
+          else:
+              selected = now
+          selected = sorted(selected)
+          if not selected:
+              print('No changed canonical URLs; IndexNow skipped.')
+              raise SystemExit(0)
+          key_url = base + key + '.txt'
+          with urllib.request.urlopen(key_url, timeout=20) as response:
+              if response.status != 200 or response.read().decode('utf-8').strip() != key:
+                  raise SystemExit('IndexNow key verification failed')
+          valid = []
+          for url in selected:
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      if response.status == 200 and url in now:
+                          valid.append(url)
+              except urllib.error.HTTPError as error:
+                  if error.code in (404, 410) and url not in now:
+                      valid.append(url)
+                  else:
+                      print('Skipped', url, 'HTTP', error.code)
+          if not valid:
+              print('No verified changed canonical URLs; skipped.')
+              raise SystemExit(0)
+          body = json.dumps({'host':urlsplit(base).hostname,'key':key,'keyLocation':key_url,'urlList':valid}).encode()
+          request = urllib.request.Request('https://api.indexnow.org/indexnow',data=body,headers={'Content-Type':'application/json; charset=utf-8'},method='POST')
+          try:
+              with urllib.request.urlopen(request,timeout=30) as response:
+                  print('IndexNow HTTP',response.status,'URLs:',len(valid))
+          except urllib.error.HTTPError as error:
+              print('IndexNow HTTP',error.code, 'Pages remains deployed.')
+          except (TimeoutError, urllib.error.URLError) as error:
+              print('IndexNow temporary network error:',error,'Pages remains deployed.')
+          PY
